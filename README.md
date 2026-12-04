@@ -1,6 +1,6 @@
 # 🪻 Bluebonnet
 
-Bluebonnet is my personal bootc image based on **bluefin**.
+Bluebonnet is my personal bootc image based on **bluefin**. Its build tooling comes from [Universal Blue's image template](https://github.com/ublue-os/image-template) and was last synchronized with [d0875c3](https://github.com/ublue-os/image-template/commit/d0875c37fb10b251854f5ced7ab8e46c5a29bf79).
 
 ## Features
 
@@ -26,3 +26,9 @@ Bluebonnet is my personal bootc image based on **bluefin**.
 sudo bootc switch ghcr.io/vivienm/<variant>:stable
 sudo systemctl reboot
 ```
+
+## Local builds
+
+Use `just build` to build `bluebonnet:stable` with Podman. Pass a variant name to build it instead, for example `just build bluebonnet-dx-nvidia-open`. The defaults and image metadata are set in `image-template.env`.
+
+Use `just ostree-rechunk` or `just rechunk` to rechunk a local image. Both commands accept the same image name and tag as `just build`.

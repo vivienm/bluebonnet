@@ -2,6 +2,9 @@
 
 set -ouex pipefail
 
+# Install files from the build context without altering existing directories.
+tar -C /ctx/system_files --exclude=.gitkeep -cf - . | tar -C / --no-overwrite-dir -xf -
+
 echo "::group:: Install Python bindings for Nautilus"
 dnf -y install nautilus-python
 echo "::endgroup::"

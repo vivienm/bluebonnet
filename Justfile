@@ -1,6 +1,13 @@
-export image_name := env("IMAGE_NAME", "bluebonnet")
-export default_tag := env("DEFAULT_TAG", "stable")
-export bib_image := env("BIB_IMAGE", "quay.io/centos-bootc/bootc-image-builder:latest")
+set dotenv-filename := "image-template.env"
+set dotenv-load := true
+
+export image_name := env_var("IMAGE_NAME")
+export default_tag := env_var("DEFAULT_TAG")
+export bib_image := env_var("BIB_IMAGE")
+export source_repository := env("SOURCE_REPOSITORY", env_var("REPO_ORGANIZATION") + "/bluebonnet")
+export image_desc := env_var("IMAGE_DESC")
+export image_keywords := env_var("IMAGE_KEYWORDS")
+export image_logo_url := env_var("IMAGE_LOGO_URL")
 
 alias build-vm := build-qcow2
 alias rebuild-vm := rebuild-qcow2
@@ -13,7 +20,7 @@ default:
 # Check Just Syntax
 [group('Just')]
 check:
-    #!/usr/bin/bash
+    #!/usr/bin/env bash
     find . -type f -name "*.just" | while read -r file; do
     	echo "Checking syntax: $file"
     	just --unstable --fmt --check -f $file
@@ -24,7 +31,7 @@ check:
 # Fix Just Syntax
 [group('Just')]
 fix:
-    #!/usr/bin/bash
+    #!/usr/bin/env bash
     find . -type f -name "*.just" | while read -r file; do
     	echo "Checking syntax: $file"
     	just --unstable --fmt -f $file
@@ -35,7 +42,7 @@ fix:
 # Clean Repo
 [group('Utility')]
 clean:
-    #!/usr/bin/bash
+    #!/usr/bin/env bash
     set -eoux pipefail
     touch _build
     find *_build* -exec rm -rf {} \;
@@ -54,51 +61,134 @@ sudo-clean:
 [group('Utility')]
 [private]
 sudoif command *args:
-    #!/usr/bin/bash
+    #!/usr/bin/env bash
     function sudoif(){
         if [[ "${UID}" -eq 0 ]]; then
             "$@"
         elif [[ "$(command -v sudo)" && -n "${SSH_ASKPASS:-}" ]] && [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
-            /usr/bin/sudo --askpass "$@" || exit 1
+            sudo --askpass "$@" || exit 1
         elif [[ "$(command -v sudo)" ]]; then
-            /usr/bin/sudo "$@" || exit 1
+            sudo "$@" || exit 1
         else
             exit 1
         fi
     }
     sudoif {{ command }} {{ args }}
 
-# This Justfile recipe builds a container image using Podman.
-#
-# Arguments:
-#   $target_image - The tag you want to apply to the image (default: $image_name).
-#   $tag - The tag for the image (default: $default_tag).
-#
-# The script constructs the version string using the tag and the current date.
-# If the git working directory is clean, it also includes the short SHA of the current HEAD.
-#
-# just build $target_image $tag
-#
-# Example usage:
-#   just build aurora lts
-#
-# This will build an image 'aurora:lts' with DX and GDX enabled.
-#
-
 # Build the image using the specified parameters
 build $target_image=image_name $tag=default_tag:
     #!/usr/bin/env bash
+    set -euo pipefail
 
-    BUILD_ARGS=("--build-arg" "BASE_IMAGE=ghcr.io/ublue-os/${target_image/#bluebonnet/bluefin}:${tag}")
-    if [[ -z "$(git status -s)" ]]; then
-        BUILD_ARGS+=("--build-arg" "SHA_HEAD_SHORT=$(git rev-parse --short HEAD)")
+    variant=${target_image##*/}
+    base_image=${BASE_IMAGE:-ghcr.io/ublue-os/${variant/#bluebonnet/bluefin}:${tag}}
+    labels=(
+        --label "containers.bootc=1"
+        --label "io.artifacthub.package.deprecated=false"
+        --label "io.artifacthub.package.keywords=${image_keywords}"
+        --label "io.artifacthub.package.license=Apache-2.0"
+        --label "io.artifacthub.package.logo-url=${image_logo_url}"
+        --label "io.artifacthub.package.prerelease=false"
+        --label "org.opencontainers.image.created=$(date -u +%FT%TZ)"
+        --label "org.opencontainers.image.description=${image_desc}"
+        --label "org.opencontainers.image.title=${variant}"
+        --label "org.opencontainers.image.vendor=${source_repository%%/*}"
+    )
+    if [[ -z "$(git status --porcelain)" ]]; then
+        revision=$(git rev-parse HEAD)
+        readme_url="https://raw.githubusercontent.com/${source_repository}/${revision}/README.md"
+        labels+=(
+            --label "io.artifacthub.package.readme-url=${readme_url}"
+            --label "org.opencontainers.image.documentation=${readme_url}"
+            --label "org.opencontainers.image.revision=${revision}"
+            --label "org.opencontainers.image.source=https://github.com/${source_repository}/blob/${revision}/Containerfile"
+            --label "org.opencontainers.image.url=https://github.com/${source_repository}/tree/${revision}"
+            --label "org.opencontainers.image.version=${tag}.$(date -u +%Y%m%d)-${revision:0:7}"
+        )
     fi
 
     podman build \
-        "${BUILD_ARGS[@]}" \
+        --build-arg "BASE_IMAGE=${base_image}" \
+        "${labels[@]}" \
         --pull=newer \
         --tag "${target_image}:${tag}" \
         .
+
+# Split the image for smaller updates using Chunkah
+rechunk $target_image=image_name $tag=default_tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    workdir=$(mktemp -d ./_build_chunkah.XXXXXX)
+    trap 'rm -rf -- "$workdir"' EXIT
+    image="${target_image}:${tag}"
+    podman image inspect "$image" > "$workdir/config.json"
+    mkdir "$workdir/output"
+
+    podman run --rm --network=none \
+        --mount "type=image,src=${image},target=/chunkah" \
+        --volume "${PWD}/${workdir}/config.json:/chunkah-config.json:ro,Z" \
+        --volume "${PWD}/${workdir}/output:/run/out:Z" \
+        quay.io/coreos/chunkah:latest \
+        build --verbose --compressed --max-layers 128 --prune /sysroot/ \
+        --label ostree.commit- --label ostree.final-diffid- \
+        --config /chunkah-config.json --output oci:/run/out/chunked
+
+    chunked_image=$(podman pull "oci:${workdir}/output/chunked")
+    podman tag "$chunked_image" "$image"
+
+# Split the image for smaller updates using rpm-ostree
+ostree-rechunk $target_image=image_name $tag=default_tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    image="${target_image}:${tag}"
+    repository=$(podman image inspect --format '{{ '{{.RepoTags}}' }}' "$image")
+    read -r -a references <<< "${repository:1:-1}"
+    # Podman uses the localhost prefix for local names without a registry.
+    for reference in "${references[@]}"; do
+        if [[ "$reference" == "$image" || "$reference" == "localhost/${image}" ]]; then
+            image=$reference
+            break
+        fi
+    done
+    graphroot=$(podman info --format '{{ '{{.Store.GraphRoot}}' }}')
+
+    podman run --rm --pull=never --network=none --privileged \
+        --mount "type=image,src=${image},target=/rpm-ostree" \
+        --mount "type=bind,src=${graphroot},target=/run/host-container-storage,rw" \
+        --mount type=tmpfs,target=/run/rpm-ostree-storage \
+        --entrypoint /usr/bin/rpm-ostree "$image" \
+        compose build-chunked-oci --max-layers 127 --format-version=2 --bootc \
+        --rootfs /rpm-ostree \
+        --output "containers-storage:[overlay@/run/host-container-storage+/run/rpm-ostree-storage]${image}"
+
+# Generate published tags for a local build
+[group('Utility')]
+generate-build-tags $tag=default_tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    build_date=$(date -u +%Y%m%d)
+    tags=("$tag" "${tag}.${build_date}" "$build_date" "${tag}-${build_date}")
+    if [[ -z "$(git status --porcelain)" ]]; then
+        revision=$(git rev-parse --short=7 HEAD)
+        tags+=("${tag}-${revision}" "${tag}-${build_date}-${revision}" "${build_date}-${revision}")
+    fi
+    printf '%s\n' "${tags[*]}"
+
+# Apply aliases to the locally built image
+[group('Utility')]
+tag-images $target_image $tag $aliases:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    read -r -a tags <<< "$aliases"
+    refs=()
+    for alias_tag in "${tags[@]}"; do
+        refs+=("${target_image}:${alias_tag}")
+    done
+    podman tag "${target_image}:${tag}" "${refs[@]}"
 
 # Command: _rootful_load_image
 # Description: This script checks if the current user is root or running under sudo. If not, it attempts to resolve the image tag using podman inspect.
@@ -118,7 +208,7 @@ build $target_image=image_name $tag=default_tag:
 # 4. If the image is not found, pull it from the remote repository into reootful podman.
 
 _rootful_load_image $target_image=image_name $tag=default_tag:
-    #!/usr/bin/bash
+    #!/usr/bin/env bash
     set -eoux pipefail
 
     # Check if already running as root or under sudo
@@ -223,7 +313,7 @@ rebuild-iso $target_image=("localhost/" + image_name) $tag=default_tag: && (_reb
 
 # Run a virtual machine with the specified image type and configuration
 _run-vm $target_image $tag $type $config:
-    #!/usr/bin/bash
+    #!/usr/bin/env bash
     set -eoux pipefail
 
     # Determine the image file based on the type
@@ -288,7 +378,7 @@ spawn-vm rebuild="0" type="qcow2" ram="6G":
       -M "bootc-image" \
       --console=gui \
       --cpus=2 \
-      --ram=$(echo {{ ram }}| /usr/bin/numfmt --from=iec) \
+      --ram=$(echo {{ ram }}| numfmt --from=iec) \
       --network-user-mode \
       --vsock=false --pass-ssh-key=false \
       -i ./output/**/*.{{ type }}
@@ -303,7 +393,7 @@ lint:
         exit 1
     fi
     # Run shellcheck on all Bash scripts
-    /usr/bin/find . -iname "*.sh" -type f -exec shellcheck "{}" ';'
+    find . -iname "*.sh" -type f -exec shellcheck "{}" +
 
 # Runs shfmt on all Bash scripts
 format:
@@ -315,4 +405,4 @@ format:
         exit 1
     fi
     # Run shfmt on all Bash scripts
-    /usr/bin/find . -iname "*.sh" -type f -exec shfmt --write "{}" ';'
+    find . -iname "*.sh" -type f -exec shfmt --write "{}" +
