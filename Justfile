@@ -1,5 +1,4 @@
 set dotenv-filename := "image-template.env"
-set dotenv-load := true
 
 export image_name := env_var("IMAGE_NAME")
 export default_tag := env_var("DEFAULT_TAG")
